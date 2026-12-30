@@ -1,97 +1,90 @@
-// Lossless packing: reflected vertices share six float32 bit patterns. Float
-// deltas use separate byte planes; references and indices use signed varints.
-const MAGIC = 0x4c4f4733;
+// Compact mesh format. Positions are stored in 1/32767 units and normals as
+// 12-bit octahedral pairs. Each column is delta coded, and vertices are numbered
+// by first use so an index only stores its distance from the newest vertex.
+// The low and high bytes are split into two planes, which gzip compresses well.
+const MAGIC = 0x4c4f4734;
+const HEADER_BYTES = 12;
+const COLUMNS = 5; // x, y, z, and the two octahedral normal coordinates
+const POSITION_STEPS = 32767;
+const NORMAL_STEPS = 2047;
 
-export function packMesh(buffer) {
-  const header = new Uint32Array(buffer, 0, 4);
-  const [, vertexCount, indexCount] = header;
-  const positions = new Uint32Array(buffer, 16, vertexCount * 3);
-  const normals = new Uint32Array(buffer, 16 + vertexCount * 12, vertexCount * 3);
-  const indices = new Uint32Array(buffer, 16 + vertexCount * 24, indexCount);
-  const lookup = new Map(), unique = [], references = [];
+const zigzag = value => (value << 1) ^ (value >> 31);
+const unzigzag = value => (value >>> 1) ^ -(value & 1);
+const fold = (a, b) => (1 - Math.abs(b)) * (a < 0 ? -1 : 1);
+
+function encodeNormal(x, y, z) {
+  const sum = Math.abs(x) + Math.abs(y) + Math.abs(z);
+  const u = x / sum, v = y / sum;
+  return (z < 0 ? [fold(u, v), fold(v, u)] : [u, v]).map(value => Math.round(value * NORMAL_STEPS));
+}
+
+function decodeNormal(u, v) {
+  u /= NORMAL_STEPS;
+  v /= NORMAL_STEPS;
+  const z = 1 - Math.abs(u) - Math.abs(v);
+  const [x, y] = z < 0 ? [fold(u, v), fold(v, u)] : [u, v];
+  const length = Math.hypot(x, y, z);
+  return [x / length, y / length, z / length];
+}
+
+/** Pack `{ positions, normals, indices }`; vertices must be ordered by first use. */
+export function packMesh({ positions, normals, indices }) {
+  const vertexCount = positions.length / 3;
+  const words = new Uint16Array(vertexCount * COLUMNS + indices.length);
+  const previous = new Array(COLUMNS).fill(0);
   for (let i = 0; i < vertexCount; i++) {
-    const p = i * 3;
-    const row = [positions[p], positions[p + 1], positions[p + 2] & 0x7fffffff,
-      normals[p], normals[p + 1], normals[p + 2] & 0x7fffffff];
-    const key = row.join(',');
-    if (!lookup.has(key)) { lookup.set(key, unique.length / 6); unique.push(...row); }
-    references.push(lookup.get(key) * 4 + (positions[p + 2] >>> 31) + 2 * (normals[p + 2] >>> 31));
+    const row = [
+      ...Array.from(positions.subarray(i * 3, i * 3 + 3), value => Math.round(value * POSITION_STEPS)),
+      ...encodeNormal(...normals.subarray(i * 3, i * 3 + 3)),
+    ];
+    row.forEach((value, column) => {
+      words[column * vertexCount + i] = zigzag((value - previous[column]) << 16 >> 16);
+      previous[column] = value;
+    });
   }
-  const count = unique.length / 6;
-  const planes = new Uint8Array(unique.length * 4);
-  for (let i = 0; i < unique.length; i++) {
-    const delta = (unique[i] - (i >= 6 ? unique[i - 6] : 0)) >>> 0;
-    for (let byte = 0; byte < 4; byte++) {
-      planes[(i % 6 * 4 + byte) * count + Math.floor(i / 6)] = delta >>> (byte * 8) & 255;
-    }
-  }
-  const variable = [];
-  for (const values of [references, indices]) {
-    let previous = 0;
-    for (const value of values) {
-      const delta = value - previous;
-      previous = value;
-      let encoded = ((delta << 1) ^ (delta >> 31)) >>> 0;
-      while (encoded >= 128) { variable.push((encoded & 127) | 128); encoded >>>= 7; }
-      variable.push(encoded);
-    }
-  }
-  const result = new Uint8Array(16 + planes.length + variable.length);
-  new Uint32Array(result.buffer, 0, 4).set([MAGIC, vertexCount, indexCount, count]);
-  result.set(planes, 16);
-  result.set(variable, 16 + planes.length);
-  return result;
+  let next = 0;
+  indices.forEach((index, i) => {
+    if (index > next) throw new Error('Vertices are not ordered by first use');
+    words[vertexCount * COLUMNS + i] = next - index;
+    if (index === next) next++;
+  });
+
+  const bytes = new Uint8Array(HEADER_BYTES + words.length * 2);
+  new Uint32Array(bytes.buffer, 0, 3).set([MAGIC, vertexCount, indices.length]);
+  words.forEach((word, i) => {
+    bytes[HEADER_BYTES + i] = word;
+    bytes[HEADER_BYTES + words.length + i] = word >>> 8;
+  });
+  return bytes;
 }
 
 export function unpackMesh(buffer) {
-  const bytes = new Uint8Array(buffer);
-  if (bytes.length < 16) throw new Error('Truncated logo mesh');
-  const [magic, vertexCount, indexCount, count] = new Uint32Array(buffer, 0, 4);
-  if (magic !== MAGIC || count > vertexCount || vertexCount > 1000000 || indexCount > 6000000 || bytes.length < 16 + count * 24) {
-    throw new Error('Invalid packed logo mesh');
-  }
-  const unique = new Uint32Array(count * 6);
-  for (let i = 0; i < unique.length; i++) {
-    let delta = 0;
-    for (let byte = 0; byte < 4; byte++) {
-      delta |= bytes[16 + (i % 6 * 4 + byte) * count + Math.floor(i / 6)] << (byte * 8);
-    }
-    unique[i] = delta + (i >= 6 ? unique[i - 6] : 0);
-  }
-  let cursor = 16 + count * 24;
-  function readDelta() {
-    let value = 0;
-    for (let shift = 0; shift <= 28; shift += 7) {
-      if (cursor >= bytes.length) throw new Error('Truncated logo mesh');
-      const byte = bytes[cursor++];
-      value |= (byte & 127) << shift;
-      if (!(byte & 128)) return (value >>> 1) ^ -(value & 1);
-    }
-    throw new Error('Invalid mesh index');
-  }
-  const result = new ArrayBuffer(16 + vertexCount * 24 + indexCount * 4);
-  new Uint32Array(result, 0, 4).set([0x4c4f474f, vertexCount, indexCount, 2]);
-  const positions = new Uint32Array(result, 16, vertexCount * 3);
-  const normals = new Uint32Array(result, 16 + vertexCount * 12, vertexCount * 3);
-  let reference = 0;
+  if (buffer.byteLength < HEADER_BYTES) throw new Error('Truncated logo mesh');
+  const [magic, vertexCount, indexCount] = new Uint32Array(buffer, 0, 3);
+  if (magic !== MAGIC || vertexCount > 0x10000) throw new Error('Invalid logo mesh');
+  const wordCount = vertexCount * COLUMNS + indexCount;
+  if (buffer.byteLength !== HEADER_BYTES + wordCount * 2) throw new Error('Truncated logo mesh');
+
+  const bytes = new Uint8Array(buffer, HEADER_BYTES);
+  const word = i => bytes[i] | bytes[wordCount + i] << 8;
+  const positions = new Float32Array(vertexCount * 3);
+  const normals = new Float32Array(vertexCount * 3);
+  const row = new Int16Array(COLUMNS); // Wraps around exactly like the encoder's deltas.
   for (let i = 0; i < vertexCount; i++) {
-    reference += readDelta();
-    if (reference < 0 || reference >= count * 4) throw new Error('Invalid mesh reference');
-    const offset = (reference >>> 2) * 6;
-    positions.set(unique.subarray(offset, offset + 3), i * 3);
-    normals.set(unique.subarray(offset + 3, offset + 6), i * 3);
-    positions[i * 3 + 2] ^= (reference & 1) << 31;
-    normals[i * 3 + 2] ^= (reference & 2) << 30;
+    for (let column = 0; column < COLUMNS; column++) row[column] += unzigzag(word(column * vertexCount + i));
+    const [x, y, z, u, v] = row;
+    positions.set([x / POSITION_STEPS, y / POSITION_STEPS, z / POSITION_STEPS], i * 3);
+    normals.set(decodeNormal(u, v), i * 3);
   }
-  const indices = new Uint32Array(result, 16 + vertexCount * 24, indexCount);
-  let index = 0;
+  const indices = new Uint16Array(indexCount);
+  let next = 0;
   for (let i = 0; i < indexCount; i++) {
-    index += readDelta();
-    if (index < 0 || index >= vertexCount) throw new Error('Invalid mesh index');
+    const index = next - word(vertexCount * COLUMNS + i);
+    if (index < 0 || index >= vertexCount) throw new Error('Invalid logo mesh index');
     indices[i] = index;
+    if (index === next) next++;
   }
-  if (cursor !== bytes.length) throw new Error('Unexpected mesh data');
-  return result;
+  return { positions, normals, indices };
 }
 
 export async function decodeMesh(buffer) {

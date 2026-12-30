@@ -1,80 +1,111 @@
-import * as CANNON from 'cannon-es';
-import { shape } from './logo-shape.js';
-import { halfThickness, convexHull } from './logo-math.js';
+import { Body, ConvexPolyhedron, Plane, PointToPointConstraint, Vec3, World } from 'cannon-es';
+import { halfThickness } from './logo-math.js';
+import shape from './logo-shape.json' with { type: 'json' };
 
 export const STEP = 1 / 120;
 
-export function createPhysics(width, height) {
-  const world = new CANNON.World({ gravity: new CANNON.Vec3(0, 0, 0), allowSleep: true });
-  world.solver.iterations = 20;
-  world.solver.tolerance = 1e-8;
-  world.defaultContactMaterial.friction = 0.12;
-  world.defaultContactMaterial.restitution = 0.82;
-  world.defaultContactMaterial.contactEquationStiffness = 1e8;
-  world.defaultContactMaterial.contactEquationRelaxation = 4;
+const RESTITUTION = 0.82;
+const MAX_SPEED = 8;
+const MAX_SPIN = 18;
+const WALL_SLACK = 0.08;
 
+const clamp = (value, limit) => Math.max(-limit, Math.min(limit, value));
+
+function limitLength(vector, limit) {
+  const length = vector.length();
+  if (length > limit) vector.scale(limit / length, vector);
+}
+
+function createBody() {
   // Only infinite page walls collide with this body. A convex envelope preserves
   // the silhouette's extreme contact points without filling the rendered notch.
-  const hull = convexHull(shape.points);
-  const n = hull.length;
-  const vertices = [-halfThickness, halfThickness].flatMap(z => hull.map(p => new CANNON.Vec3(p.x, p.y, z)));
-  const faces = [Array.from({ length: n }, (_, i) => n - i - 1), Array.from({ length: n }, (_, i) => n + i)];
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    faces.push([i, j, j + n, i + n]);
-  }
-  const body = new CANNON.Body({
-    mass: 1, shape: new CANNON.ConvexPolyhedron({ vertices, faces }),
-    linearDamping: 0, angularDamping: 0,
-    linearFactor: new CANNON.Vec3(1, 1, 0),
-    sleepSpeedLimit: 0.008, sleepTimeLimit: 0.6,
+  const n = shape.hull.length;
+  const ring = Array.from({ length: n }, (_, i) => i);
+  const vertices = [-halfThickness, halfThickness].flatMap(z => shape.hull.map(([x, y]) => new Vec3(x, y, z)));
+  const faces = [
+    ring.toReversed(),
+    ring.map(i => n + i),
+    ...ring.map(i => [i, (i + 1) % n, (i + 1) % n + n, i + n]),
+  ];
+  const body = new Body({
+    mass: 1,
+    shape: new ConvexPolyhedron({ vertices, faces }),
+    linearDamping: 0,
+    angularDamping: 0,
+    linearFactor: new Vec3(1, 1, 0),
+    sleepSpeedLimit: 0.008,
+    sleepTimeLimit: 0.6,
   });
   // Approximate the rounded body as a uniform solid silhouette centered on its
   // area centroid, rather than using the collision envelope's bounding box.
-  const thicknessVariance = (2 * halfThickness) ** 2 / 12;
-  body.inertia.set(shape.varianceY + thicknessVariance, shape.varianceX + thicknessVariance, shape.varianceX + shape.varianceY);
+  const { varianceX, varianceY } = shape;
+  const varianceZ = (2 * halfThickness) ** 2 / 12;
+  body.inertia.set(varianceY + varianceZ, varianceX + varianceZ, varianceX + varianceY);
   body.invInertia.set(1 / body.inertia.x, 1 / body.inertia.y, 1 / body.inertia.z);
   body.updateInertiaWorld(true);
-  world.addBody(body);
-  const cursor = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC, collisionFilterGroup: 0, collisionFilterMask: 0 });
-  world.addBody(cursor);
-  const walls = Array.from({ length: 4 }, () => {
-    const wall = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
-    world.addBody(wall);
+  return { body, vertices };
+}
+
+export function createPhysics(width, height) {
+  const world = new World({ allowSleep: true });
+  world.solver.iterations = 20;
+  world.solver.tolerance = 1e-8;
+  Object.assign(world.defaultContactMaterial, {
+    friction: 0.12,
+    restitution: RESTITUTION,
+    contactEquationStiffness: 1e8,
+    contactEquationRelaxation: 4,
+  });
+
+  const { body, vertices } = createBody();
+  const cursor = new Body({ mass: 0, type: Body.KINEMATIC, collisionFilterGroup: 0, collisionFilterMask: 0 });
+  // Left, right, bottom and top planes, each facing the page.
+  const walls = [[0, 1], [0, -1], [-1, 0], [1, 0]].map(([x, y]) => {
+    const wall = new Body({ mass: 0, shape: new Plane() });
+    wall.quaternion.setFromEuler(x * Math.PI / 2, y * Math.PI / 2, 0);
     return wall;
   });
-  walls[0].quaternion.setFromEuler(0, Math.PI / 2, 0);
-  walls[1].quaternion.setFromEuler(0, -Math.PI / 2, 0);
-  walls[2].quaternion.setFromEuler(-Math.PI / 2, 0, 0);
-  walls[3].quaternion.setFromEuler(Math.PI / 2, 0, 0);
-  let joint = null;
-  let bounds = { width, height };
+  [body, cursor, ...walls].forEach(item => world.addBody(item));
 
-  function resize(w, h) {
-    bounds = { width: w, height: h };
-    walls[0].position.set(-w / 2, 0, 0);
-    walls[1].position.set(w / 2, 0, 0);
-    walls[2].position.set(0, -h / 2, 0);
-    walls[3].position.set(0, h / 2, 0);
-    walls.forEach(wall => { wall.aabbNeedsUpdate = true; });
-    contain();
+  let joint = null;
+  let halfWidth, halfHeight;
+
+  // Rendering interpolates from the previous step. After a jump there is none.
+  function skipInterpolation() {
+    body.previousPosition.copy(body.position);
+    body.previousQuaternion.copy(body.quaternion);
   }
 
+  // Safety projection for viewport shrink and very fast pointer motion. Normal
+  // wall response (including contact torque) is handled by the impulse solver.
   function contain(slack = 0) {
     body.updateAABB();
-    const { lowerBound: lo, upperBound: hi } = body.aabb;
-    // Safety projection for viewport shrink and very fast pointer motion. Normal
-    // wall response (including contact torque) is handled by the impulse solver.
-    for (const [axis, size] of [['x', bounds.width], ['y', bounds.height]]) {
-      if (lo[axis] < -size / 2 - slack) {
-        body.position[axis] += -size / 2 - lo[axis];
-        if (body.velocity[axis] < 0) body.velocity[axis] *= -0.82;
-      } else if (hi[axis] > size / 2 + slack) {
-        body.position[axis] -= hi[axis] - size / 2;
-        if (body.velocity[axis] > 0) body.velocity[axis] *= -0.82;
+    const { lowerBound, upperBound } = body.aabb;
+    for (const [axis, limit] of [['x', halfWidth], ['y', halfHeight]]) {
+      const below = -limit - lowerBound[axis];
+      const above = upperBound[axis] - limit;
+      if (below > slack) {
+        body.position[axis] += below;
+        if (body.velocity[axis] < 0) body.velocity[axis] *= -RESTITUTION;
+      } else if (above > slack) {
+        body.position[axis] -= above;
+        if (body.velocity[axis] > 0) body.velocity[axis] *= -RESTITUTION;
       }
     }
     body.aabbNeedsUpdate = true;
+  }
+
+  function resize(newWidth, newHeight) {
+    halfWidth = newWidth / 2;
+    halfHeight = newHeight / 2;
+    const [left, right, bottom, top] = walls;
+    left.position.x = -halfWidth;
+    right.position.x = halfWidth;
+    bottom.position.y = -halfHeight;
+    top.position.y = halfHeight;
+    walls.forEach(wall => { wall.aabbNeedsUpdate = true; });
+    contain();
+    skipInterpolation();
   }
 
   function release() {
@@ -85,41 +116,47 @@ export function createPhysics(width, height) {
   function grab(point) {
     release();
     body.wakeUp();
-    const pivot = body.pointToLocalFrame(new CANNON.Vec3(point.x, point.y, point.z));
+    body.updateInertiaWorld(true);
     cursor.position.copy(point);
-    cursor.velocity.setZero();
-    joint = new CANNON.PointToPointConstraint(body, pivot, cursor, new CANNON.Vec3(), 70);
+    joint = new PointToPointConstraint(body, body.pointToLocalFrame(cursor.position), cursor, new Vec3(), 70);
     joint.collideConnected = false;
-    for (const equation of joint.equations) equation.setSpookParams(1800, 5, STEP);
+    joint.equations.forEach(equation => equation.setSpookParams(1800, 5, STEP));
     world.addConstraint(joint);
   }
 
-  function move(point) {
-    cursor.position.set(
-      Math.max(-bounds.width / 2, Math.min(bounds.width / 2, point.x)),
-      Math.max(-bounds.height / 2, Math.min(bounds.height / 2, point.y)),
-      point.z,
-    );
+  function move({ x, y, z }) {
+    cursor.position.set(clamp(x, halfWidth), clamp(y, halfHeight), z);
     body.wakeUp();
+  }
+
+  function push(x, y) {
+    body.wakeUp();
+    body.updateInertiaWorld(true);
+    body.velocity.x += x;
+    body.velocity.y += y;
   }
 
   function step() {
     // Limit pathological pointer teleports before integration, not normal throws.
-    const speed = body.velocity.length();
-    if (speed > 8) body.velocity.scale(8 / speed, body.velocity);
-    const spin = body.angularVelocity.length();
-    if (spin > 18) body.angularVelocity.scale(18 / spin, body.angularVelocity);
+    limitLength(body.velocity, MAX_SPEED);
+    limitLength(body.angularVelocity, MAX_SPIN);
     world.step(STEP);
     body.position.z = 0;
     body.velocity.z = 0;
-    contain(0.08);
+    contain(WALL_SLACK);
   }
 
+  function setPose(position, quaternion) {
+    body.position.copy(position);
+    body.quaternion.copy(quaternion);
+    body.aabbNeedsUpdate = true;
+    skipInterpolation();
+  }
+
+  /** Rest at a position, square to the camera to preserve the original silhouette. */
   function reset(x, y) {
     release();
     body.position.set(x, y, 0);
-    // Start square to the camera, preserving the original silhouette.
-    // Depth becomes visible naturally when the user rotates it.
     body.quaternion.setFromEuler(0, 0, shape.angle);
     body.velocity.setZero();
     body.angularVelocity.setZero();
@@ -128,9 +165,14 @@ export function createPhysics(width, height) {
     body.updateInertiaWorld(true);
     body.sleep();
     contain();
+    skipInterpolation();
   }
 
   resize(width, height);
   reset(0, 0);
-  return { world, body, vertices, resize, grab, move, release, step, reset, contain, get dragging() { return joint !== null; } };
+  return {
+    world, body, vertices, resize, grab, move, push, release, step, setPose, reset,
+    get dragging() { return joint !== null; },
+    get sleeping() { return body.sleepState === Body.SLEEPING; },
+  };
 }

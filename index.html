@@ -10,15 +10,15 @@
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Mablr" />
     <meta property="og:description" content="Rust x Ethereum Engineer" />
-    <meta property="og:image" content="assets/logo.webp" />
+    <meta property="og:image" content="https://mablr.org/assets/logo.webp" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#0b0c10" />
 
     <link rel="icon" type="image/webp" href="assets/favicon.webp" />
     <link rel="preload" href="assets/ubuntu_mono.woff2" as="font" type="font/woff2" crossorigin />
     <noscript><style>.logo[hidden] { display: block !important; }</style></noscript>
-    <link rel="preload" href="assets/logo-mesh.bin?v=6df57eb95e131073" as="fetch" crossorigin />
-    <link rel="stylesheet" href="assets/styles.css?v=14d09e22e3fcbcdc" />
+    <link rel="preload" href="assets/logo-mesh.bin?v=9038a88ca8604742" as="fetch" crossorigin />
+    <link rel="stylesheet" href="assets/styles.css?v=0252692a1b853024" />
   </head>
   <body>
     <main class="site">
@@ -47,8 +47,11 @@
         </nav>
       </section>
     </main>
-    <p id="logo-help" class="logo-help" hidden>Drag to play</p>
+    <div class="logo-stage" hidden>
+      <button class="logo-handle" type="button" aria-label="Drag the 3D logo. Arrow keys push it. Escape resets it." aria-describedby="logo-help"></button>
+      <p id="logo-help" class="logo-help">Drag to play</p>
+    </div>
     <button class="btn logo-reset" type="button" hidden>Reset logo</button>
-    <script type="module" onerror="document.querySelector('.logo').hidden = false" src="assets/logo-3d.js?v=6fc4d6291b0b1ae6"></script>
+    <script type="module" onerror="document.querySelector('.logo').hidden = false" src="assets/logo-3d.js?v=b1f886872ca6837d"></script>
   </body>
 </html>

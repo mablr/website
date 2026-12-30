@@ -1,15 +1,17 @@
-import { gzipSync } from 'node:zlib';
-import { packMesh } from '../src/logo-mesh-codec.js';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
+import { MeshoptEncoder, MeshoptSimplifier } from 'meshoptimizer';
 import * as THREE from 'three';
 import { MarchingCubes } from 'three/addons/objects/MarchingCubes.js';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
-import { polygonProperties, halfThickness } from '../src/logo-math.js';
+import { convexHull, halfThickness, polygonProperties } from '../src/logo-math.js';
+import { packMesh } from '../src/logo-mesh-codec.js';
 
 const field = JSON.parse(readFileSync(new URL('./logo-field.json', import.meta.url)));
 const { resolution: n, span, origin, distance } = field;
 const zSpan = 0.6;
 const shoulderRadius = 0.035;
+const triangleCount = 20000;
 
 // Trace the same zero contour that the solid uses, for its mass and collider.
 const segments = [];
@@ -44,11 +46,14 @@ for (;;) {
   outline.push(next);
   if (outline.length > segments.length + 1) throw new Error('Contour traversal failed');
 }
-writeFileSync(new URL('../src/logo-outline.json', import.meta.url), JSON.stringify(outline) + '\n');
 const shape = polygonProperties(outline);
+// The page only needs the mass properties and convex envelope of the silhouette.
+const { points, ...properties } = shape;
+const hull = convexHull(points).map(({ x, y }) => [x, y]);
+writeFileSync(new URL('../src/logo-shape.json', import.meta.url), `${JSON.stringify({ ...properties, hull })}\n`);
+
 const c = Math.cos(shape.angle), s = Math.sin(shape.angle);
-const material = new THREE.MeshBasicMaterial();
-const surface = new MarchingCubes(n, material, false, false, 300000);
+const surface = new MarchingCubes(n, new THREE.MeshBasicMaterial(), false, false, 300000);
 surface.isolation = 0;
 for (let z = 0; z < n; z++) {
   const height = (z / n - 0.5) * zSpan;
@@ -80,17 +85,27 @@ const raw = new THREE.BufferGeometry();
 raw.setAttribute('position', new THREE.BufferAttribute(positions, 3));
 raw.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
 const mesh = mergeVertices(raw, 1e-6);
-// Packed float32 positions/normals, followed by uint32 triangle indices.
-const count = mesh.getAttribute('position').count;
-const header = new Uint32Array([0x4c4f474f, count, mesh.index.count, 2]);
-const data = new Float32Array(count * 6);
-data.set(mesh.getAttribute('position').array, 0);
-data.set(mesh.getAttribute('normal').array, count * 3);
-const original = Buffer.concat([
-  Buffer.from(header.buffer), Buffer.from(data.buffer), Buffer.from(new Uint32Array(mesh.index.array).buffer),
-]);
-const packed = gzipSync(packMesh(original.buffer.slice(original.byteOffset, original.byteOffset + original.byteLength)), { level: 9 });
+
+// Marching cubes tessellates far below a pixel. Collapse edges while weighing normal
+// error, because reflections reveal a bent normal long before a moved vertex. The
+// kept vertices retain their exact field gradients.
+await Promise.all([MeshoptSimplifier.ready, MeshoptEncoder.ready]);
+const densePositions = mesh.getAttribute('position').array;
+const denseNormals = mesh.getAttribute('normal').array;
+const [indices, error] = MeshoptSimplifier.simplifyWithAttributes(
+  new Uint32Array(mesh.index.array), densePositions, 3, denseNormals, 3, [0.2, 0.2, 0.2], null, triangleCount * 3, 1,
+);
+const [remap, count] = MeshoptEncoder.reorderMesh(indices, true, true); // Also remaps the indices.
+const reorder = source => {
+  const target = new Float32Array(count * 3);
+  remap.forEach((to, from) => {
+    if (to !== 0xffffffff) target.set(source.subarray(from * 3, from * 3 + 3), to * 3);
+  });
+  return target;
+};
+const packed = gzipSync(
+  packMesh({ positions: reorder(densePositions), normals: reorder(denseNormals), indices }), { level: 9 },
+);
 writeFileSync(new URL('../assets/logo-mesh.bin', import.meta.url), packed);
-console.log(`Lossless mesh: ${original.length} → ${packed.length} bytes`);
-console.log(`Logo mesh: ${count} vertices, ${mesh.index.count / 3} triangles`);
-mesh.dispose(); raw.dispose(); surface.geometry.dispose(); material.dispose();
+console.log(`Triangles: ${mesh.index.count / 3} → ${indices.length / 3} (error ${error.toExponential(1)})`);
+console.log(`Logo mesh: ${count} vertices, ${packed.length} bytes`);

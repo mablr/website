@@ -1,191 +1,222 @@
-import * as THREE from 'three';
-import { decodeMesh } from './logo-mesh-codec.js';
-import { createGeometry, shape } from './logo-shape.js';
+import {
+  Mesh, NeutralToneMapping, OrthographicCamera, Quaternion, Raycaster, Scene, Vector3, WebGLRenderer,
+} from 'three';
+import { createGeometry } from './logo-geometry.js';
+import { createAmbientLight, createLogoMaterial, createStudio } from './logo-material.js';
 import { convexHull } from './logo-math.js';
+import { decodeMesh } from './logo-mesh-codec.js';
 import { createPhysics, STEP } from './logo-physics.js';
-import { createLogoMaterial, addLogoLighting } from './logo-material.js';
+import shape from './logo-shape.json' with { type: 'json' };
+
+const IMAGE_ASPECT = 686 / 656;
+const MAX_PIXEL_RATIO = 2;
+const MAX_FRAME_TIME = 0.05;
+const RETURN_TIME = 0.65;
+const PUSH_SPEED = 0.8;
+const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
 
 const slot = document.querySelector('.logo-slot');
-const fallback = slot.querySelector('img');
+const fallback = slot.querySelector('.logo');
+const stage = document.querySelector('.logo-stage');
+const handle = stage.querySelector('.logo-handle');
+const help = stage.querySelector('.logo-help');
+const resetButton = document.querySelector('.logo-reset');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
 let renderer;
 try {
-  renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
-} catch {
+  renderer = new WebGLRenderer({ alpha: true, antialias: true });
+  const response = await fetch(LOGO_MESH_URL);
+  if (!response.ok) throw new Error(`Logo mesh request failed (${response.status})`);
+  start(createGeometry(await decodeMesh(await response.arrayBuffer())));
+} catch (error) {
+  renderer?.dispose();
+  stage.hidden = true;
   fallback.hidden = false;
-}
-if (renderer) {
-  fetch(LOGO_MESH_URL).then(response => {
-    if (!response.ok) throw new Error('Logo mesh could not be loaded');
-    return response.arrayBuffer();
-  }).then(decodeMesh).then(buffer => initialize(renderer, buffer)).catch(error => {
-    renderer.domElement.remove();
-    renderer.dispose();
-    fallback.hidden = false;
-    console.warn('Using the static logo:', error);
-  });
+  console.warn('Using the static logo:', error);
 }
 
-function initialize(renderer, buffer) {
+function start(geometry) {
   const canvas = renderer.domElement;
-  canvas.className = 'logo-scene';
+  canvas.className = 'logo-canvas';
   canvas.setAttribute('aria-hidden', 'true');
-  renderer.setClearColor(0x000000, 0);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-  renderer.toneMapping = THREE.NeutralToneMapping;
+  stage.prepend(canvas);
+  renderer.toneMapping = NeutralToneMapping;
   renderer.toneMappingExposure = 1.6;
-  document.body.append(canvas);
 
-  const handle = document.createElement('button');
-  handle.className = 'logo-handle';
-  handle.type = 'button';
-  handle.setAttribute('aria-label', 'Drag the 3D logo. Arrow keys push it. Escape resets it.');
-  handle.setAttribute('aria-describedby', 'logo-help');
-  document.body.append(handle);
-  const resetButton = document.querySelector('.logo-reset');
-  const help = document.querySelector('#logo-help');
-  const scene = new THREE.Scene();
-  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
+  const scene = new Scene();
+  const mesh = new Mesh(geometry, createLogoMaterial());
+  scene.add(mesh, createAmbientLight());
+  let studio = createStudio(renderer);
+  scene.environment = studio.texture;
+
+  const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
   camera.position.z = 10;
-  const geometry = createGeometry(buffer);
-  addLogoLighting(renderer, scene);
-  const material = createLogoMaterial();
-  const mesh = new THREE.Mesh(geometry, material);
-  scene.add(mesh);
+  const raycaster = new Raycaster();
+  const towardPage = new Vector3(0, 0, -1);
+  const vertex = new Vector3();
+  const rotation = new Quaternion(); // Three.js cannot slerp to a Cannon quaternion.
+
   const physics = createPhysics(8, 6);
-  const raycaster = new THREE.Raycaster();
-  const pointer = new THREE.Vector2();
-  const projected = new THREE.Vector3();
-  let pixelsPerUnit = 300;
-  let width = 0, height = 0, activePointer = null, grabDepth = 0;
-  let touched = false, frame = 0, lastTime = 0, accumulator = 0;
+  const { body } = physics;
+  // The body turns around its origin, so this radius bounds every orientation.
+  const radius = Math.max(...physics.vertices.map(v => v.length()));
+
+  let width, height, stageSize, pixelsPerUnit;
   let home = { x: 0, y: 0 };
+  let touched = false;
+  let activePointer = null, grabDepth = 0;
   let returning = null;
+  let frame = 0, lastTime = 0, accumulator = 0;
 
-  function syncMesh() {
-    mesh.position.copy(physics.body.position);
-    mesh.quaternion.copy(physics.body.quaternion);
-    mesh.updateMatrixWorld(true);
+  const toWorld = (clientX, clientY, z) => new Vector3(
+    (clientX - width / 2) / pixelsPerUnit, (height / 2 - clientY) / pixelsPerUnit, z,
+  );
+
+  /** Pose the mesh between the last two physics steps; 1 is the current state. */
+  function poseMesh(alpha) {
+    mesh.position.lerpVectors(body.previousPosition, body.position, alpha);
+    mesh.quaternion.copy(body.previousQuaternion).slerp(rotation.copy(body.quaternion), alpha);
+    mesh.updateMatrixWorld();
   }
 
-  function updateHandle() {
-    // A clipped hit region follows the projected solid, so the full-screen
-    // drawing canvas never blocks navigation or scrolling elsewhere on the page.
-    const points = physics.vertices.map(v => {
-      projected.set(v.x, v.y, v.z).applyMatrix4(mesh.matrixWorld).project(camera);
-      return { x: (projected.x + 1) * width / 2, y: (1 - projected.y) * height / 2 };
-    });
-    const hull = convexHull(points);
-    const left = Math.min(...points.map(p => p.x));
-    const top = Math.min(...points.map(p => p.y));
-    const w = Math.max(...points.map(p => p.x)) - left;
-    const h = Math.max(...points.map(p => p.y)) - top;
-    help.style.left = `${Math.max(60, Math.min(width - 60, left + w / 2))}px`;
-    help.style.top = `${Math.max(8, Math.min(height - 40, top >= 48 ? top - 40 : top + h + 12))}px`;
-    handle.style.left = `${left}px`;
-    handle.style.top = `${top}px`;
-    handle.style.width = `${w}px`;
-    handle.style.height = `${h}px`;
-    handle.style.clipPath = `polygon(${hull.map(p => `${(p.x - left) / w * 100}% ${(p.y - top) / h * 100}%`).join(',')})`;
+  /**
+   * The stage is a square just larger than the logo that follows it. Snapping it to
+   * device pixels, and moving the camera to match, keeps the image perfectly sharp.
+   */
+  function placeStage() {
+    const snap = value => Math.round(value * devicePixelRatio) / devicePixelRatio;
+    const left = snap(width / 2 + mesh.position.x * pixelsPerUnit - stageSize / 2);
+    const top = snap(height / 2 - mesh.position.y * pixelsPerUnit - stageSize / 2);
+    camera.position.copy(toWorld(left + stageSize / 2, top + stageSize / 2, camera.position.z));
+    stage.style.translate = `${left}px ${top}px`;
+    return { left, top };
   }
 
-  function draw() {
-    syncMesh();
-    updateHandle();
+  /** Clip the hit region to the projected solid so it never covers the page around it. */
+  function updateHandle({ left, top }) {
+    const hull = convexHull(physics.vertices.map(v => {
+      vertex.copy(v).applyMatrix4(mesh.matrixWorld).sub(camera.position);
+      return { x: stageSize / 2 + vertex.x * pixelsPerUnit, y: stageSize / 2 - vertex.y * pixelsPerUnit };
+    }));
+    handle.style.clipPath = `polygon(${hull.map(p => `${p.x.toFixed(1)}px ${p.y.toFixed(1)}px`).join()})`;
+
+    const xs = hull.map(p => p.x), ys = hull.map(p => p.y);
+    const center = left + (Math.min(...xs) + Math.max(...xs)) / 2;
+    const above = top + Math.min(...ys), below = top + Math.max(...ys);
+    const helpTop = above >= 48 ? above - 40 : below + 12;
+    help.style.translate = `${clamp(center, 60, width - 60) - left}px ${clamp(helpTop, 8, height - 40) - top}px`;
+  }
+
+  function draw(alpha = 1) {
+    poseMesh(alpha);
+    updateHandle(placeStage());
     renderer.render(scene, camera);
   }
 
-  function resize() {
+  function layout() {
     release();
     const previousScale = pixelsPerUnit;
-    width = document.documentElement.clientWidth;
-    height = window.innerHeight;
     const rect = slot.getBoundingClientRect();
+    width = document.documentElement.clientWidth;
+    height = innerHeight;
     // The model's outline is approximately one world unit wide.
     pixelsPerUnit = Math.min(rect.width, height / 2.5);
-    camera.left = -width / pixelsPerUnit / 2;
-    camera.right = -camera.left;
-    camera.top = height / pixelsPerUnit / 2;
-    camera.bottom = -camera.top;
+
+    const pixelRatio = Math.min(devicePixelRatio, MAX_PIXEL_RATIO);
+    const resolution = Math.ceil((2 * radius * pixelsPerUnit + 2) * pixelRatio);
+    if (canvas.width !== resolution) renderer.setSize(resolution, resolution, false);
+    stageSize = resolution / pixelRatio;
+    stage.style.width = stage.style.height = `${stageSize}px`;
+    camera.right = camera.top = stageSize / pixelsPerUnit / 2;
+    camera.left = camera.bottom = -camera.right;
     camera.updateProjectionMatrix();
-    renderer.setSize(width, height);
-    home = {
-      x: (rect.left + rect.width / 2 - width / 2) / pixelsPerUnit,
-      y: (height / 2 - rect.top - rect.height / 2) / pixelsPerUnit,
-    };
-    physics.body.position.x *= previousScale / pixelsPerUnit;
-    physics.body.position.y *= previousScale / pixelsPerUnit;
+
+    // Align the original image rectangle, not the silhouette's bounding box, to
+    // preserve the image's transparent margins and exact position.
+    home = toWorld(rect.left + rect.width / 2, rect.top + rect.height / 2, 0);
+    home.x += shape.center.x - 0.5;
+    home.y += shape.center.y + IMAGE_ASPECT / 2;
+
+    if (touched) {
+      body.position.scale(previousScale / pixelsPerUnit, body.position);
+      body.wakeUp();
+    }
     physics.resize(width / pixelsPerUnit, height / pixelsPerUnit);
-    if (!touched) reset();
-    else { physics.body.wakeUp(); wake(); draw(); }
+    if (touched) {
+      wake();
+      draw();
+    } else {
+      reset();
+    }
   }
 
   function tick(time) {
-    frame = 0;
-    if (document.hidden) return;
-    const elapsed = lastTime ? Math.min((time - lastTime) / 1000, 0.05) : STEP;
+    const elapsed = lastTime ? Math.min((time - lastTime) / 1000, MAX_FRAME_TIME) : STEP;
     lastTime = time;
+    frame = requestAnimationFrame(tick);
     if (returning) {
       returning.elapsed += elapsed;
-      const t = Math.min(returning.elapsed / 0.65, 1);
+      const t = returning.elapsed / RETURN_TIME;
+      if (t >= 1) {
+        reset();
+        return;
+      }
+      const { from, to } = returning;
       const eased = t * t * (3 - 2 * t);
-      physics.body.position.copy(returning.fromPosition.clone().lerp(returning.toPosition, eased));
-      physics.body.quaternion.copy(returning.fromRotation.clone().slerp(returning.toRotation, eased));
-      physics.body.aabbNeedsUpdate = true;
-      if (t === 1) reset();
-      else { draw(); frame = requestAnimationFrame(tick); }
+      physics.setPose(
+        mesh.position.lerpVectors(from.position, to.position, eased),
+        mesh.quaternion.slerpQuaternions(from.quaternion, to.quaternion, eased),
+      );
+      draw();
       return;
     }
-    accumulator += elapsed;
-    while (accumulator >= STEP) {
-      physics.step();
-      accumulator -= STEP;
+    for (accumulator += elapsed; accumulator >= STEP; accumulator -= STEP) physics.step();
+    if (physics.sleeping && !physics.dragging) {
+      stop();
+      draw();
+    } else {
+      draw(accumulator / STEP);
     }
-    draw();
-    if (physics.dragging || physics.body.sleepState !== 2) frame = requestAnimationFrame(tick);
-    else { lastTime = 0; accumulator = 0; }
   }
 
   function wake() {
-    if (!frame && !document.hidden) {
-      lastTime = 0;
-      frame = requestAnimationFrame(tick);
-    }
+    if (!frame && !document.hidden) frame = requestAnimationFrame(tick);
   }
 
-  function stopAnimation() {
+  function stop() {
     cancelAnimationFrame(frame);
-    frame = 0;
-    lastTime = 0;
-    accumulator = 0;
+    frame = lastTime = accumulator = 0;
   }
 
-  function reset(smooth = false) {
-    const fromPosition = new THREE.Vector3().copy(physics.body.position);
-    const fromRotation = new THREE.Quaternion().copy(physics.body.quaternion);
-    returning = null;
+  const currentPose = () => ({
+    position: new Vector3().copy(body.position),
+    quaternion: new Quaternion().copy(body.quaternion),
+  });
+
+  function reset({ smooth = false } = {}) {
+    const from = currentPose();
     release();
-    touched = false;
+    stop();
     physics.reset(home.x, home.y);
-    // Align the original image rectangle, not the silhouette bounding box.
-    // This preserves the image's transparent margins and its exact projection.
-    physics.body.position.x += shape.center.x - 0.5;
-    physics.body.position.y += shape.center.y + 686 / 656 / 2;
-    physics.contain();
+    touched = false;
+    returning = null;
     resetButton.hidden = true;
-    stopAnimation();
-    if (smooth && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      returning = {
-        fromPosition, fromRotation,
-        toPosition: new THREE.Vector3().copy(physics.body.position),
-        toRotation: new THREE.Quaternion().copy(physics.body.quaternion),
-        elapsed: 0,
-      };
-      physics.body.position.copy(fromPosition);
-      physics.body.quaternion.copy(fromRotation);
-      physics.body.aabbNeedsUpdate = true;
+    if (smooth && !reducedMotion.matches) {
+      returning = { from, to: currentPose(), elapsed: 0 };
+      physics.setPose(from.position, from.quaternion);
       wake();
     }
     draw();
+  }
+
+  function touch() {
+    returning = null;
+    touched = true;
+    resetButton.hidden = false;
+    wake();
   }
 
   function release() {
@@ -195,89 +226,80 @@ function initialize(renderer, buffer) {
     physics.release();
     handle.classList.remove('is-dragging');
     if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
-    wake();
-  }
-
-  function markTouched() {
-    returning = null;
-    physics.body.updateInertiaWorld(true);
-    touched = true;
-    resetButton.hidden = false;
   }
 
   handle.addEventListener('pointerdown', event => {
     if (activePointer !== null || !event.isPrimary || event.button !== 0) return;
-    pointer.set(event.clientX / width * 2 - 1, 1 - event.clientY / height * 2);
-    syncMesh();
-    raycaster.setFromCamera(pointer, camera);
-    const hit = raycaster.intersectObject(mesh)[0];
+    poseMesh(1);
+    raycaster.set(toWorld(event.clientX, event.clientY, camera.position.z), towardPage);
+    const [hit] = raycaster.intersectObject(mesh);
     if (!hit) return;
     event.preventDefault();
-    handle.classList.add('pointer-focused');
+    handle.classList.add('pointer-focused', 'is-dragging');
     handle.focus({ preventScroll: true });
-    markTouched();
+    handle.setPointerCapture(event.pointerId);
     activePointer = event.pointerId;
     grabDepth = hit.point.z;
     physics.grab(hit.point);
-    handle.setPointerCapture(event.pointerId);
-    handle.classList.add('is-dragging');
-    wake();
+    touch();
   });
   handle.addEventListener('pointermove', event => {
-    if (event.pointerId !== activePointer) return;
-    physics.move({ x: (event.clientX - width / 2) / pixelsPerUnit, y: (height / 2 - event.clientY) / pixelsPerUnit, z: grabDepth });
+    if (event.pointerId === activePointer) physics.move(toWorld(event.clientX, event.clientY, grabDepth));
   });
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     handle.addEventListener(type, event => {
       if (event.pointerId === activePointer) release();
     });
   }
-  handle.addEventListener('dblclick', () => reset(true));
+  handle.addEventListener('dblclick', () => reset({ smooth: true }));
   handle.addEventListener('blur', () => handle.classList.remove('pointer-focused'));
   handle.addEventListener('keydown', event => {
     handle.classList.remove('pointer-focused');
-    const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
-    if (directions[event.key]) {
-      event.preventDefault();
-      markTouched();
-      physics.body.wakeUp();
-      const [x, y] = directions[event.key];
-      physics.body.velocity.x += x * 0.8;
-      physics.body.velocity.y += y * 0.8;
-      wake();
+    if (event.key in ARROWS) {
+      const [x, y] = ARROWS[event.key];
+      physics.push(x * PUSH_SPEED, y * PUSH_SPEED);
+      touch();
     } else if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      reset(true);
+      reset({ smooth: true });
+    } else {
+      return;
     }
+    event.preventDefault();
   });
-  document.addEventListener('keydown', event => { if (event.key === 'Escape') reset(true); });
-  resetButton.addEventListener('click', () => { reset(true); handle.classList.remove('pointer-focused'); handle.focus({ preventScroll: true }); });
-  window.addEventListener('blur', release);
+  resetButton.addEventListener('click', () => {
+    reset({ smooth: true });
+    handle.classList.remove('pointer-focused');
+    handle.focus({ preventScroll: true });
+  });
+
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') reset({ smooth: true });
+  });
   document.addEventListener('visibilitychange', () => {
     release();
-    stopAnimation();
-    if (!document.hidden && (returning || physics.body.sleepState !== 2)) wake();
+    stop();
+    if (returning || !physics.sleeping) wake();
   });
-  window.addEventListener('resize', resize);
-  window.addEventListener('scroll', () => { if (!touched) resize(); }, { passive: true });
-  canvas.addEventListener('webglcontextlost', event => {
-    event.preventDefault();
-    release();
-    cancelAnimationFrame(frame);
-    frame = 0;
-    canvas.hidden = handle.hidden = resetButton.hidden = help.hidden = true;
-    canvas.classList.remove('is-ready');
+  addEventListener('blur', release);
+  addEventListener('resize', layout);
+  addEventListener('scroll', () => { if (!touched) layout(); }, { passive: true });
+
+  canvas.addEventListener('webglcontextlost', () => {
+    reset();
+    studio.dispose();
+    stage.hidden = true;
     fallback.hidden = false;
   });
   canvas.addEventListener('webglcontextrestored', () => {
-    canvas.hidden = handle.hidden = help.hidden = false;
+    // Reflections live in a GPU texture that does not survive a lost context.
+    studio = createStudio(renderer);
+    scene.environment = studio.texture;
     fallback.hidden = true;
-    reset();
-    canvas.classList.add('is-ready');
+    stage.hidden = false;
+    layout();
   });
-  resize();
-  fallback.hidden = true;
-  canvas.classList.add('is-ready');
-  help.hidden = false;
-  document.fonts.ready.then(() => { if (!touched) resize(); });
+
+  layout();
+  stage.hidden = false;
+  document.fonts.ready.then(() => { if (!touched) layout(); });
 }

@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Vec3 } from 'cannon-es';
 import { createPhysics, STEP } from '../src/logo-physics.js';
-import { shape } from '../src/logo-shape.js';
 import { polygonProperties } from '../src/logo-math.js';
+import shape from '../src/logo-shape.json' with { type: 'json' };
 
 const advance = (sim, seconds) => { for (let i = 0; i < seconds / STEP; i++) sim.step(); };
 const close = (actual, expected, epsilon = 1e-8) => assert.ok(Math.abs(actual - expected) < epsilon, `${actual} != ${expected}`);
@@ -101,13 +101,32 @@ test('resize contains the body and reset removes momentum and joints', () => {
   assert.equal(sim.body.angularVelocity.length(), 0);
 });
 
-test('mass uses the silhouette centroid and principal inertia axes', () => {
-  const centered = polygonProperties(shape.points);
-  close(centered.center.x, 0);
-  close(centered.center.y, 0);
-  const square = polygonProperties([{x:0,y:0},{x:2,y:0},{x:2,y:2},{x:0,y:2}]);
-  close(square.center.x, 1);
-  close(square.center.y, 1);
-  close(square.varianceX, 1 / 3);
-  close(square.varianceY, 1 / 3);
+test('rendering can interpolate between steps, but never across a jump', () => {
+  const sim = createPhysics(100, 100);
+  sim.push(1, 0);
+  sim.step();
+  close(sim.body.position.x - sim.body.previousPosition.x, STEP);
+  sim.setPose(new Vec3(3, 2, 0), sim.body.quaternion);
+  assert.deepEqual(sim.body.previousPosition, sim.body.position);
+  sim.reset(1, 1);
+  assert.deepEqual(sim.body.previousPosition, sim.body.position);
+  assert.deepEqual(sim.body.previousQuaternion, sim.body.quaternion);
+  assert.ok(sim.sleeping);
+});
+
+test('mass properties use the area centroid and principal axes', () => {
+  const properties = polygonProperties([{ x: 0, y: 0 }, { x: 2, y: 0 }, { x: 2, y: 2 }, { x: 0, y: 2 }]);
+  close(properties.center.x, 1);
+  close(properties.center.y, 1);
+  close(properties.varianceX, 1 / 3);
+  close(properties.varianceY, 1 / 3);
+});
+
+test('the collision envelope is convex and surrounds the center of mass', () => {
+  shape.hull.forEach(([ax, ay], i) => {
+    const [bx, by] = shape.hull[(i + 1) % shape.hull.length];
+    const [cx, cy] = shape.hull[(i + 2) % shape.hull.length];
+    assert.ok((bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0, 'Hull turns inward');
+    assert.ok(ax * by - ay * bx > 0, 'Center of mass is outside the hull');
+  });
 });

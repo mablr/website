@@ -58,31 +58,35 @@ body {
   height: auto;
 }
 
-.logo-scene {
-  opacity: 0;
+/* A square that follows the 3D logo; only the clipped handle takes input. */
+.logo-stage {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
   z-index: 2;
   pointer-events: none;
-}
-
-.logo-scene.is-ready {
-  opacity: 1;
+  will-change: translate;
   animation: logo-appear .55s ease-out;
 }
 
 @keyframes logo-appear {
   from { opacity: 0; }
-  to { opacity: 1; }
+}
+
+.logo-canvas,
+.logo-handle {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 
 .logo-handle {
-  position: fixed;
-  z-index: 3;
   border: 0;
   outline: none;
   padding: 0;
   background: transparent;
+  pointer-events: auto;
   cursor: grab;
   touch-action: none;
   user-select: none;
@@ -94,8 +98,9 @@ body {
 .logo-handle:focus-visible:not(.pointer-focused) { background: rgba(255, 255, 255, 0.16); }
 
 .logo-help {
-  position: fixed;
-  z-index: 4;
+  position: absolute;
+  top: 0;
+  left: 0;
   margin: 0;
   padding: 7px 12px;
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -104,22 +109,21 @@ body {
   color: var(--text-1);
   font-size: 12px;
   white-space: nowrap;
-  pointer-events: none;
   opacity: 0;
   transform: translate(-50%, -3px);
   transition: opacity .18s ease, transform .18s ease;
 }
 
+.logo-handle:focus-visible:not(.pointer-focused, .is-dragging) + .logo-help {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
 @media (hover: hover) {
-  body:has(.logo-handle:hover:not(.is-dragging)) .logo-help {
+  .logo-handle:hover:not(.is-dragging) + .logo-help {
     opacity: 1;
     transform: translate(-50%, 0);
   }
-}
-
-body:has(.logo-handle:focus-visible:not(.pointer-focused):not(.is-dragging)) .logo-help {
-  opacity: 1;
-  transform: translate(-50%, 0);
 }
 
 .logo-reset {
@@ -131,6 +135,7 @@ body:has(.logo-handle:focus-visible:not(.pointer-focused):not(.is-dragging)) .lo
   font-size: 13px;
   cursor: pointer;
 }
+
 [hidden] { display: none !important; }
 
 h1 {
@@ -178,7 +183,7 @@ h2 {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .logo-scene.is-ready { animation: none; }
+  .logo-stage { animation: none; }
   .btn,
   .logo-help {
     transition: none;

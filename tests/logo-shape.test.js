@@ -1,9 +1,9 @@
 import test from 'node:test';
-import { decodeMesh } from '../src/logo-mesh-codec.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createGeometry } from '../src/logo-shape.js';
+import { createGeometry } from '../src/logo-geometry.js';
 import { halfThickness } from '../src/logo-math.js';
+import { decodeMesh } from '../src/logo-mesh-codec.js';
 
 test('rounded front, back and shoulders join into a closed surface without cracks', async () => {
   const data = readFileSync(new URL('../assets/logo-mesh.bin', import.meta.url));
@@ -22,8 +22,8 @@ test('rounded front, back and shoulders join into a closed surface without crack
   for (const count of edges.values()) assert.equal(count, 2, 'Open or non-manifold seam');
   for (const value of positions.array) assert.ok(Number.isFinite(value));
   geometry.computeBoundingBox();
-  assert.ok(geometry.boundingBox.max.z <= halfThickness + 1e-6);
-  assert.ok(geometry.boundingBox.min.z >= -halfThickness - 1e-6);
+  assert.ok(geometry.boundingBox.max.z <= halfThickness + 2e-5);
+  assert.ok(geometry.boundingBox.min.z >= -halfThickness - 2e-5);
   assert.ok(geometry.boundingBox.max.z > 0.08, 'Front is curved outward');
   assert.ok(geometry.boundingBox.min.z < -0.08, 'Back is curved outward');
   geometry.dispose();
